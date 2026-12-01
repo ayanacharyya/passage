@@ -869,7 +869,7 @@ def get_suffixes_and_paths(args, required_lines=[]):
     # ------------add new keywords to args---------------
     args.line_list = required_lines.copy()
     if 'Ha' in required_lines and 'SII' not in args.line_list: args.line_list += ['SII'] # if Halpha is required so usually SII must also be present, so might as well use it for stacking where available
-    if 'OII' in required_lines and 'NeIII-3867' not in args.line_list: args.line_list += ['NeIII-3867'] # if OII is required so usually NeIII must also be present, so might as well use it for stacking where available
+    #if 'OII' in required_lines and 'NeIII-3867' not in args.line_list: args.line_list += ['NeIII-3867'] # if OII is required so usually NeIII must also be present, so might as well use it for stacking where available
     print(f'\nWill stack and compute metallicity using these {len(args.line_list)} lines: {args.line_list}.\n')
 
     args.deproject_text = '_nodeproject' if args.skip_deproject else ''

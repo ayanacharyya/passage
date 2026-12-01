@@ -5,13 +5,223 @@
     Created: 23-11-26
     Example: run explore_ngdeep.py --snr_cut_o3 3 --sn_cut_ha 10 --sn_cut_hb 2
              run explore_ngdeep.py --snr_cut_all 3 --sn_cut_ha 50 --log_mass_cut 10
+             run explore_ngdeep.py --snr_cut_all 10 --log_mass_cut 10
 '''
 
 from header import *
 from util import *
+from download_ngdeep_pngs import build_session, extract_links, download_single_file
 setup_plot_style()
 
 start_time = datetime.now()
+
+# --------------------------------------------------------------------------------------------------------------------
+def find_galaxy_png(plots_dir, grizli_id, plot_type):
+    '''
+    Locate <plots_dir>/<plot_type>/*_<grizli_id>.<plot_type>.png (insensitive to zero-padding)
+    '''
+    plots_dir = Path(plots_dir)
+    pattern = re.compile(rf'[_-]0*{int(grizli_id)}[._]{re.escape(plot_type)}\.png$', flags=re.IGNORECASE)
+
+    search_dirs = [plots_dir / plot_type, plots_dir]
+    for d in search_dirs:
+        if not d.exists():
+            continue
+        for p in sorted(d.glob('*.png')):
+            if pattern.search(p.name):
+                return p
+    return None
+
+# --------------------------------------------------------------------------------------------------------------------
+def make_combined_galaxy_plot(row, plots_dir, out_pdf_dir, fig_width=9.0):
+    '''
+    Combine Grizli PNGs for one galaxy into a single 1-page PDF with layout:
+      Row 1 (full width):  stack.png
+      Row 2 (half width):  full.png | sed.png
+      Row 3 (full width):  line.png
+    '''
+    gid = int(row['grizli_ID'][7:])
+    plot_types = ('stack', 'full', 'sed', 'line')
+
+    # Pre-load images to compute natural height ratios for each row
+    loaded = {}
+    for ptype in plot_types:
+        png_path = find_galaxy_png(plots_dir, gid, ptype)
+        if png_path is not None:
+            img = mpimg.imread(png_path)
+            h, w = img.shape[:2]
+            loaded[ptype] = (png_path, img, h / w)
+        else:
+            loaded[ptype] = (None, None, None)
+
+    # Row height in units of total figure width (fallbacks used if an image is missing)
+    h_row0 = loaded['stack'][2] if loaded['stack'][2] is not None else 0.25
+    h_full = 0.5 * loaded['full'][2] if loaded['full'][2] is not None else 0.35
+    h_sed  = 0.5 * loaded['sed'][2]  if loaded['sed'][2]  is not None else 0.35
+    h_row1 = max(h_full, h_sed)
+    h_row2 = loaded['line'][2]  if loaded['line'][2]  is not None else 0.30
+
+    height_ratios = [h_row0, h_row1, h_row2]
+    fig_height = fig_width * sum(height_ratios) + 1.2  # extra room for suptitle & subplot titles
+
+    fig = plt.figure(figsize=(fig_width, fig_height), constrained_layout=True)
+    gs = gridspec.GridSpec(3, 2, figure=fig, height_ratios=height_ratios)
+
+    layout = [
+        ('stack', fig.add_subplot(gs[0, :])),
+        ('full',  fig.add_subplot(gs[1, 0])),
+        ('sed',   fig.add_subplot(gs[1, 1])),
+        ('line',  fig.add_subplot(gs[2, :])),
+    ]
+
+    for ptype, ax in layout:
+        png_path, img, _ = loaded[ptype]
+        if img is not None:
+            ax.imshow(img, origin='upper')
+            ax.set_title(f'{png_path.name}', fontsize=11)
+        else:
+            ax.text(0.5, 0.5, f'Missing {ptype}.png\n(grizli_ID={gid})', ha='center', va='center', fontsize=12)
+        ax.axis('off')
+
+    fig.suptitle(
+        f"NGDEEP grizli_ID={gid} | id={int(row['id'])} | z={row['spec_z']:.3f} | "
+        f"logM*={row['log_mass']:.2f} | Ha S/N={row['Ha_sn']:.1f} | OIII S/N={row['OIII_sn']:.1f}",
+        fontsize=14,
+    )
+
+    save_fig(fig, out_pdf_dir, f'ngdeep_{gid:05d}_summary.png', args, dpi=200)
+    return
+
+# --------------------------------------------------------------------------------------------------------------------
+def build_remote_fits_index(session, base_url):
+    '''
+    Scrape base_url once and map integer grizli_ID -> (filename, url) for all *full.fits(.gz) files
+    '''
+    if not base_url.endswith('/'):
+        base_url += '/'
+    resp = session.get(base_url, timeout=30)
+    resp.raise_for_status()
+
+    id_to_file = {}
+    for url in extract_links(resp.text, base_url):
+        fname = unquote(Path(urlparse(url).path).name)
+        m = re.search(r'_(\d+)\.full\.fits(?:\.gz)?$', fname, flags=re.IGNORECASE)
+        if m:
+            id_to_file[int(m.group(1))] = (fname, url)
+    return id_to_file
+
+# --------------------------------------------------------------------------------------------------------------------
+def download_selected_full_fits(df_int, fits_dir, base_url, username, password, overwrite=False):
+    '''
+    Download *full.fits files for every grizli_ID in df_int into fits_dir.
+    Returns dict mapping grizli_ID (int) -> local Path
+    '''
+    fits_dir = Path(fits_dir)
+    fits_dir.mkdir(parents=True, exist_ok=True)
+
+    session = build_session(username, password, test_url=base_url)
+    remote_index = build_remote_fits_index(session, base_url)
+
+    local_paths = {}
+    for gid_raw in df_int['grizli_ID'].dropna().unique():
+        gid = int(gid_raw[7:])
+        if gid not in remote_index:
+            print(f'  [MISSING REMOTE] grizli_ID={gid}: no *full.fits found in {base_url}')
+            continue
+
+        fname, url = remote_index[gid]
+        dest = fits_dir / fname
+        status, saved_path = download_single_file(session, url, dest, overwrite=overwrite)
+        print(f'  [{status.upper()}] {saved_path.name}')
+        local_paths[gid] = saved_path
+
+    return local_paths
+
+# --------------------------------------------------------------------------------------------------------------------
+def _get_sky_footprint(hdu):
+    '''Return (center_skycoord, width_quantity, height_quantity) for a 2D image HDU.'''
+    w = pywcs.WCS(hdu.header).celestial
+    ny, nx = hdu.data.shape
+    center = w.pixel_to_world((nx - 1) / 2.0, (ny - 1) / 2.0)
+
+    # proj_plane_pixel_scales returns degrees per pixel along axis 0 (x) and axis 1 (y)
+    xscale_deg, yscale_deg = pywcs.utils.proj_plane_pixel_scales(w)
+    width = (nx * xscale_deg) * u.deg
+    height = (ny * yscale_deg) * u.deg
+    return center, width, height
+
+# --------------------------------------------------------------------------------------------------------------------
+def plot_emission_line_maps(gid, fits_path, out_dir, row=None, include_dsci=True, lines_to_plot=None, cmap='inferno'):
+    '''
+    Extract all (or selected) LINE extensions from a Grizli *full.fits file
+    and plot them as subplots in a single figure.
+    '''
+    with fits.open(fits_path) as hdul:
+        panels = []
+        ref_hdu = hdul['DSCI'] if ('DSCI' in hdul and hdul['DSCI'].data is not None) else None
+
+        if ref_hdu is not None:
+            ref_center, ref_w, ref_h = _get_sky_footprint(ref_hdu)
+            if include_dsci:
+                panels.append(('Direct (DSCI)', ref_hdu.data, 'gray_r'))
+
+        for hdu in hdul:
+            if hdu.name == 'LINE' and hdu.data is not None:
+                line_name = str(hdu.header.get('EXTVER', hdu.header.get('LINE', 'LINE'))).strip()
+                if lines_to_plot is not None and line_name not in lines_to_plot:
+                    continue
+
+                data = hdu.data
+                if ref_hdu is not None:
+                    try:
+                        line_wcs = pywcs.WCS(hdu.header).celestial
+                        cutout = Cutout2D(data, position=ref_center, size=(ref_h, ref_w), wcs=line_wcs, mode='partial', fill_value=np.nan)
+                        data = cutout.data
+                    except Exception as exc:
+                        print(f'  [WARN] Could not WCS-crop {line_name} to DSCI ({exc}); plotting full map.')
+
+                panels.append((line_name, data, cmap))
+
+    if len(panels) == 0:
+        print(f'  No LINE extensions found in {fits_path.name}; skipping.')
+        return None
+
+    ncols = min(4, len(panels))
+    nrows = int(np.ceil(len(panels) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.6 * ncols, 3.6 * nrows), squeeze=False, constrained_layout=True)
+
+    for ax, (title, img, this_cmap) in zip(axes.flat, panels):
+        #img = np.log10(img)
+        finite = img[np.isfinite(img)]
+        if finite.size == 0:
+            ax.text(0.5, 0.5, f'No valid data\n({title})', ha='center', va='center', transform=ax.transAxes)
+            ax.set_title(title, fontsize=11)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            continue
+
+        if 'Direct' in title: vmin, vmax = np.percentile(finite, [0.1, 99.9])
+        else: vmin, vmax = np.percentile(finite, [5, 92])
+        #else: vmin, vmax = (None, None)
+
+        im = ax.imshow(img, origin='lower', cmap=this_cmap, vmin=vmin, vmax=vmax)
+        ax.set_title(title, fontsize=11)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
+
+    for ax in axes.flat[len(panels):]:
+        ax.axis('off')
+
+    if row is not None:
+        suptitle = (f"NGDEEP grizli_ID={gid} | id={int(row['id'])} | z={row['spec_z']:.3f} | "
+            f"logM*={row['log_mass']:.2f} | Ha S/N={row['Ha_sn']:.1f} | OIII S/N={row['OIII_sn']:.1f}")
+    else:
+        suptitle = fits_path.stem
+    fig.suptitle(suptitle, fontsize=13)
+
+    save_fig(fig, out_dir,f'ngdeep_{gid:05d}_linemaps.png', args, dpi=200)
+    return
 
 # --------------------------------------------------------------------------------------------------------------------
 def plot_hist(df, col_arr, xlabel, outfilename, args, range=None, bins=20):
@@ -72,7 +282,7 @@ def make_set(df, condition, label, set_arr, label_arr, colname='par_obj', silent
     return set_arr, label_arr
 
 # --------------------------------------------------------------------------------------------------------------------
-def plot_venn(df, args, required_lines=None, obs_z_range=None, outfilename='venn_selection.png', silent=False):
+def plot_venn(df, args, required_lines=None, obs_z_range=None, outfilename='venn_selection.png', silent=False, hide=False):
     '''
     To plot Venn diagrams with a given df, for whichever selection cuts are active in args
     (redshift observability from required_lines, S/N cuts, EW cuts, mass cuts, etc.)
@@ -180,6 +390,8 @@ def plot_venn(df, args, required_lines=None, obs_z_range=None, outfilename='venn
     fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.99)
     ax = draw_venn(petal_labels=petal_labels, dataset_labels=dataset_dict.keys(), hint_hidden=False, colors=colors, figsize=(8, 6), fontsize=args.fontsize / args.fontfactor, legend_loc='upper left', ax=ax)
     save_fig(fig, args.output_dir / 'plots', outfilename, args)
+    if hide:
+        plt.close()
 
     # ---------printing the conditions for each non-zero petal label----------
     print('\n')
@@ -216,7 +428,7 @@ if __name__ == "__main__":
     if not args.keep: plt.close('all')
     args.fontfactor = 1.5
     required_lines = ['Ha', 'OIII']
-    cols_to_print = ['id', 'spec_id', 'z', 'spec_z', 'Ha_sn', 'Ha_EW', 'OIII_sn', 'log_mass']
+    cols_to_print = ['id', 'grizli_ID', 'z', 'spec_z', 'Ha_sn', 'Ha_EW', 'OIII_sn', 'log_mass']
 
     # ----------reading catalog----------
     # ---the following data was downloaded from v1.2/catalogs/ in the official NGDEEP data reduction
@@ -227,6 +439,16 @@ if __name__ == "__main__":
     input_catalog_path = args.input_dir / 'NGDEEP' / input_catalog_filename
     print(f'Reading in {input_catalog_path}')
     df_input = Table.read(input_catalog_path).to_pandas()
+
+    # --------paths & credentials--------------------
+    ngdeep_base_url = 'https://web.corral.tacc.utexas.edu/ngdeepinternal/NIRISSData/Grizli_Extractions/epoch2/v1.2/Extractions_wrefit/'
+    ngdeep_user = 'ngdeepHUDF'
+    ngdeep_pass = 'ngdeep4theW!n'
+
+    plots_dir = args.input_dir / 'NGDEEP' / 'plots_v1.2'
+    fits_dir = args.input_dir / 'NGDEEP' / 'full_fits_v1.2'
+    summary_pdf_dir = args.output_dir / 'plots' / 'galaxy_summaries'
+    linemap_dir = args.output_dir / 'plots' / 'line_maps'
 
     # --------prepping catalog-----------
     available_lines = ['Ha', 'Hb', 'OIII', 'OII'] # these lines are present in the catalog, see master_catalog.readme in the same directory as above
@@ -241,7 +463,7 @@ if __name__ == "__main__":
                 (df_input['phot_dups_flag'] == 0) & \
                 (df_input['agn_flag']!=1)
 
-    base_cols_to_extract = ['id', 'spec_id', 'ra', 'dec', 'z', 'z_source', 'spec_z', 'spec_catalog', 'bayes.stellar.m_star', 'bayes.stellar.m_star_err']
+    base_cols_to_extract = ['id', 'grizli_ID', 'ra', 'dec', 'z', 'z_source', 'spec_z', 'spec_catalog', 'bayes.stellar.m_star', 'bayes.stellar.m_star_err']
     cols_to_extract = np.hstack([base_cols_to_extract, 
                                  np.hstack([[f'{line}_flux', f'{line}_ferr', f'{line}_sn'] for line in available_lines]),
                                  np.hstack([[f'{line}_EW', f'{line}_EW_err', f'{line}_EW_sn'] for line in available_lines]),
@@ -257,50 +479,34 @@ if __name__ == "__main__":
     df['log_mass'] = unp.nominal_values(quant)
     df['log_mass_err'] = unp.std_devs(quant)
     df = df.drop(columns=['bayes.stellar.m_star', 'bayes.stellar.m_star_err'])
-
-    # ---------plotting usable catalog--------------------
+    '''
+    # ---------plotting histograms of the usable catalog--------------------
     fig_sn_og = plot_hist(df, [f'{line}_sn' for line in required_lines], 'S/N', 'SN_full.png', args, range=[0, 200], bins=20)
     fig_ew_og = plot_hist(df, [f'{line}_EW' for line in required_lines], 'EW', 'EW_full.png', args, range=[0, 1000], bins=20)
     fig_mass_og = plot_hist(df, 'log_mass', r'$\log$ M$_*$/M$_\odot$', 'log_mass_full.png', args)
-
+    '''
     # ----------plotting Venn diagram--------------------------
     obs_z_range = get_observable_redshift_range(required_lines)
-    df_int, ax_venn = plot_venn(df, args, required_lines=required_lines, obs_z_range=obs_z_range, silent=True)
+    df_int, ax_venn = plot_venn(df, args, required_lines=required_lines, obs_z_range=obs_z_range, silent=True, hide=True)
     print('\n',df_int[cols_to_print])
-    '''
-    # ----------discarding based on redshift--------------------------
-    if obs_z_range is not None:
-        nobj0 = len(df)
-        df = df[df['z'].between(obs_z_range[0], obs_z_range[1])]
-        print(f'\n\tOut of the {nobj0} objects, {len(df)} had {obs_z_range[0]:.2f} < z < {obs_z_range[1]:.2f} for observability of required lines {required_lines}')
+    
+    # --------making all-in-one 1-page PDF per filtered object--------------------
+    print(f'\nBuilding 1-page summary PDFs for {len(df_int)} selected galaxies...')
+    for _, row in df_int.iterrows():
+        if pd.isna(row['grizli_ID'][7:]):
+            continue
+        make_combined_galaxy_plot(row, plots_dir=plots_dir, out_pdf_dir=summary_pdf_dir)
+    
+    # --------downloading *full.fits and plotting emission line maps per filtered object--------------------
+    print(f'\nDownloading *full.fits into {fits_dir}...')
+    fits_map = download_selected_full_fits(df_int, fits_dir=fits_dir, base_url=ngdeep_base_url, username=ngdeep_user, password=ngdeep_pass, overwrite=False)
 
-    # ----------discarding based on mass--------------------------
-    if args.log_mass_cut is not None:
-        nobj0 = len(df)
-        df = df[df['log_mass'] > args.log_mass_cut]
-        print(f'\n\tOut of the {nobj0} objects, {len(df)} had log_mass > {args.log_mass_cut}')
-
-    # -------filtering catalog-------------
-    if args.sn_cut_all is not None:
-        for line in required_lines:
-            df = df[(df[f'{line}_sn'] > args.sn_cut_all)]
-        print(f'\tOut of which, {len(df)} objects make the SNR cut {args.sn_cut_all} for ALL {len(required_lines)} required lines..')
-    if args.sn_cut_o3 is not None:
-        df = df[(df['OIII_sn'] > args.sn_cut_o3)]
-        print(f'\tOut of which, {len(df)} objects make the SNR cut {args.sn_cut_o3} for OIII..')
-    if args.sn_cut_ha is not None:
-        df = df[(df['Ha_sn'] > args.sn_cut_ha)]
-        print(f'\tOut of which, {len(df)} objects make the SNR cut {args.sn_cut_ha} for Ha..')
-    if args.sn_cut_hb is not None:
-        df = df[(df['Hb_sn'] > args.sn_cut_hb)]
-        print(f'\tOut of which, {len(df)} objects make the SNR cut {args.sn_cut_hb} for Hb..')
-
-    # ---------plotting filtered catalog--------------------
-    # fig_sn_filt = plot_hist(df, [f'{line}_sn' for line in available_lines], 'S/N', 'SN_filtered.png', args, range=[0, 200], bins=20)
-    # fig_ew_filt = plot_hist(df, [f'{line}_EW' for line in available_lines], 'EW', 'EW_full.png', args, range=[0, 1000], bins=20)
-    # fig_mass_filt = plot_hist(df, 'log_mass', r'$\log$ M$_*$/M$_\odot$', 'log_mass_filtered.png', args)
-    '''
-    # --------exploring filtered catalog--------------------
-
+    for _, row in df_int.iterrows():
+        if pd.isna(row['grizli_ID']):
+            continue
+        gid = int(row['grizli_ID'][7:])
+        if gid not in fits_map:
+            continue
+        plot_emission_line_maps(gid, fits_map[gid], linemap_dir, row=row, include_dsci=True, cmap='inferno', lines_to_plot=required_lines)
 
     print(f'Completed in {timedelta(seconds=(datetime.now() - start_time).seconds)}')

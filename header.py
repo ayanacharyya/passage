@@ -63,6 +63,7 @@ import requests
 from bs4 import BeautifulSoup
 from urllib.parse import quote as urlencode
 from urllib.request import urlretrieve
+from urllib.parse import unquote, urlparse
 from mastquery import utils as mastutils
 from mastquery import query
 from astroquery.mast import Observations
